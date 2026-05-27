@@ -3,6 +3,10 @@ import threading
 import json
 import time
 import os
+import sys
+
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+from shared.protocol import FrameTooLarge, MAX_FRAME_BYTES, encode_frame, read_frame
 
 _DEFAULT_TCP_PORT = 12345
 _CONNECT_ROUNDS = 3
@@ -266,19 +270,15 @@ class NetworkClient:
     def _listen(self):
         try:
             while self.connected:
-                raw_length = self.socket.recv(4)
-                if not raw_length:
+                try:
+                    payload = read_frame(self.socket, max_bytes=MAX_FRAME_BYTES)
+                except FrameTooLarge:
+                    print('[Network] Server sent oversized frame; disconnecting')
                     break
-                msg_length = int.from_bytes(raw_length, 'big')
+                if not payload:
+                    break
 
-                payload = b''
-                while len(payload) < msg_length:
-                    chunk = self.socket.recv(min(4096, msg_length - len(payload)))
-                    if not chunk:
-                        break
-                    payload += chunk
-
-                if payload and self.receive_callback:
+                if self.receive_callback:
                     response = json.loads(payload.decode('utf-8'))
                     self.receive_callback(response)
 
@@ -300,8 +300,7 @@ class NetworkClient:
         if not self.connected:
             return False
         try:
-            payload = json.dumps(data).encode('utf-8')
-            self.socket.sendall(len(payload).to_bytes(4, 'big') + payload)
+            self.socket.sendall(encode_frame(data, max_bytes=MAX_FRAME_BYTES))
             return True
         except Exception as e:
             print(f'Send error: {e}')

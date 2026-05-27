@@ -3,19 +3,14 @@ import json
 import pyotp
 import time
 import sys
+import os
+
+sys.path.insert(0, os.path.abspath(os.path.dirname(__file__)))
+from shared.protocol import encode_frame, read_json_message
+
 
 def recv_msg(sock):
-    raw_length = sock.recv(4)
-    if not raw_length:
-        return None
-    msg_length = int.from_bytes(raw_length, 'big')
-    payload = b''
-    while len(payload) < msg_length:
-        chunk = sock.recv(msg_length - len(payload))
-        if not chunk:
-            break
-        payload += chunk
-    return json.loads(payload.decode('utf-8'))
+    return read_json_message(sock)
 
 
 def recv_msg_optional(sock, timeout_sec=1.0):
@@ -30,8 +25,7 @@ def recv_msg_optional(sock, timeout_sec=1.0):
 
 
 def send_msg(sock, data):
-    payload = json.dumps(data).encode('utf-8')
-    sock.sendall(len(payload).to_bytes(4, 'big') + payload)
+    sock.sendall(encode_frame(data))
 
 def test_flow():
     print("Connecting to server...")

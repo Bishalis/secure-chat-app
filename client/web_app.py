@@ -15,11 +15,45 @@ from shared.crypto import CryptoUtils
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'server')))
 from rbac import permissions_for_role, normalize_role
+from rate_limit import SlidingWindowLimiter
 
 app = Flask(__name__)
 app.secret_key = os.environ.get('FLASK_SECRET_KEY') or 'dev-only-change-FLASK_SECRET_KEY-in-production'
 
 sessions = {}
+
+API_RATE_LIMIT_GENERAL = SlidingWindowLimiter(60, 60.0)  # 60/min per IP
+API_RATE_LIMIT_AUTH = SlidingWindowLimiter(10, 60.0)      # 10/min per IP for login/register/2FA setup
+API_RATE_LIMIT_ADMIN = SlidingWindowLimiter(10, 60.0)     # 10/min per IP for admin endpoints
+
+
+def _request_client_ip() -> str:
+    # Prefer X-Forwarded-For if present (useful behind reverse proxies).
+    xff = (request.headers.get('X-Forwarded-For') or '').split(',')[0].strip()
+    if xff:
+        return xff
+    return request.remote_addr or 'unknown'
+
+
+@app.before_request
+def _rate_limit_flask_api():
+    if not (request.path or '').startswith('/api/'):
+        return
+    if request.method not in ('POST', 'GET'):
+        return
+    if request.endpoint == 'static':
+        return
+
+    ip = _request_client_ip()
+    if request.path.startswith('/api/admin/'):
+        limiter = API_RATE_LIMIT_ADMIN
+    elif request.path in ('/api/login', '/api/register', '/api/verify_registration_totp'):
+        limiter = API_RATE_LIMIT_AUTH
+    else:
+        limiter = API_RATE_LIMIT_GENERAL
+
+    if not limiter.allow(f'{ip}:{request.path}'):
+        return jsonify({'error': 'Too many requests'}), 429
 
 
 @app.before_request
@@ -757,7 +791,7 @@ def index():
     response = app.make_response(
         render_template('index.html', csrf_token=session.get('csrf_token', ''))
     )
-    response.set_cookie('session_id', session_id)
+    response.set_cookie('session_id', session_id, httponly=True, samesite='Lax')
     return response
 
 
@@ -851,7 +885,7 @@ def get_status():
             'registration_verify': state['registration_verify'],
         }
     response = jsonify(payload)
-    response.set_cookie('session_id', session_id)
+    response.set_cookie('session_id', session_id, httponly=True, samesite='Lax')
     return response
 
 
@@ -1438,5 +1472,13 @@ if __name__ == '__main__':
     if len(sys.argv) > 1:
         port = int(sys.argv[1])
 
-    print(f"Starting SecureChat Client on port {port}...")
-    app.run(host='0.0.0.0', port=port, debug=True, use_reloader=False, threaded=True)
+    bind_host = os.environ.get('FLASK_BIND_HOST', '127.0.0.1')
+    debug = os.environ.get('FLASK_DEBUG', '').lower() in ('1', 'true', 'yes')
+    print(f"Starting SecureChat Client on http://{bind_host}:{port}/ (debug={debug})...")
+    app.run(
+        host=bind_host,
+        port=port,
+        debug=debug,
+        use_reloader=False,
+        threaded=True,
+    )

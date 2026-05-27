@@ -27,6 +27,24 @@ Keep this same activated shell for installs; use **two terminals** both activate
 
 ---
 
+## LAN mode (phones / other PCs on same Wi‑Fi)
+
+From the **project root**, no manual `export` needed:
+
+```bash
+chmod +x start-lan.sh   # once
+./start-lan.sh server   # terminal A
+./start-lan.sh web      # terminal B — open the URL it prints (e.g. http://192.168.x.x:5001)
+```
+
+Or one terminal: `./start-lan.sh both`
+
+Settings live in **`lan.env`** at the project root (`SECURECHAT_BIND_HOST`, `SECURECHAT_UDP_BIND`, `FLASK_BIND_HOST`).
+
+For **this Mac only** (safer default), use the steps below without `start-lan.sh`.
+
+---
+
 ## 2. Start the **server** (must be running first)
 
 In **terminal A** (project root, venv activated):

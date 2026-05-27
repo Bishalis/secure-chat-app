@@ -6,7 +6,7 @@ import sys
 import os
 import pyotp
 from database import Database
-from rate_limit import SlidingWindowLimiter
+from rate_limit import AccountLockout, SlidingWindowLimiter
 from rbac import (
     MASTER_ADMIN_USERNAME,
     can_manage_users,
@@ -19,6 +19,7 @@ _ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 from shared.crypto import CryptoUtils
+from shared.protocol import FrameTooLarge, MAX_FRAME_BYTES, encode_frame, read_frame
 
 
 def _peer_ip(client_socket):
@@ -29,16 +30,23 @@ def _peer_ip(client_socket):
 
 
 class SecureChatServer:
-    def __init__(self, host='0.0.0.0', port=12345):
+    def __init__(self, host='127.0.0.1', port=12345):
         self.host = host
         self.port = port
         self.db = Database()
         self._login_rate = SlidingWindowLimiter(25, 60.0)
         self._register_rate = SlidingWindowLimiter(8, 3600.0)
+        self._verify_totp_ip_rate = SlidingWindowLimiter(10, 60.0)
+        self._verify_totp_user_rate = SlidingWindowLimiter(8, 900.0)
+        self._action_rate = SlidingWindowLimiter(200, 60.0)
+        self._udp_discovery_rate = SlidingWindowLimiter(60, 60.0)
+        self._account_lock = AccountLockout(
+            max_failures=5, window_seconds=900.0, lockout_seconds=900.0
+        )
         self.server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.server_socket.bind((self.host, self.port))
-        self.server_socket.listen(5)
+        self.server_socket.listen(128)
         # Map username to client socket for online users
         self.clients = {}
 
@@ -72,14 +80,15 @@ class SecureChatServer:
     def _udp_discovery_listener(self):
         udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         udp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        # Bind to 0.0.0.0 to listen for broadcasts
-        udp_sock.bind(('0.0.0.0', 12346))
-        print("UDP Discovery Listener started on port 12346")
+        udp_bind = os.environ.get('SECURECHAT_UDP_BIND', '127.0.0.1')
+        udp_sock.bind((udp_bind, 12346))
+        print(f"UDP Discovery Listener started on {udp_bind}:12346")
         while True:
             try:
                 data, addr = udp_sock.recvfrom(1024)
                 if data == b'DISCOVER_SERVER':
-                    udp_sock.sendto(b'SERVER_HERE', addr)
+                    if self._udp_discovery_rate.allow(addr[0]):
+                        udp_sock.sendto(b'SERVER_HERE', addr)
             except Exception as e:
                 print(f"UDP Error: {e}")
 
@@ -89,10 +98,11 @@ class SecureChatServer:
         current_user_role = None
         try:
             # Small handshake so the client can confirm the link before both sides block on app traffic.
-            ready = json.dumps(
-                {'status': 'ok', 'action': 'SERVER_READY', 'tcp_port': self.port}
-            ).encode('utf-8')
-            client_socket.sendall(len(ready).to_bytes(4, 'big') + ready)
+            client_socket.sendall(
+                encode_frame(
+                    {'status': 'ok', 'action': 'SERVER_READY', 'tcp_port': self.port}
+                )
+            )
         except OSError:
             try:
                 client_socket.close()
@@ -101,26 +111,28 @@ class SecureChatServer:
             return
         try:
             while True:
-                # Read length header (4 bytes)
-                raw_length = client_socket.recv(4)
-                if not raw_length:
+                peer_ip = _peer_ip(client_socket)
+                try:
+                    payload = read_frame(client_socket, max_bytes=MAX_FRAME_BYTES)
+                except FrameTooLarge as ex:
+                    print(f"[SECURITY] frame too large ip={peer_ip} len={ex.length}")
                     break
-                msg_length = int.from_bytes(raw_length, 'big')
-                
-                # Read payload
-                payload = b''
-                while len(payload) < msg_length:
-                    chunk = client_socket.recv(min(4096, msg_length - len(payload)))
-                    if not chunk:
-                        break
-                    payload += chunk
-                
                 if not payload:
                     break
 
+                if not self._action_rate.allow(peer_ip):
+                    print(f"[SECURITY] action rate limited ip={peer_ip}")
+                    self.send_response(
+                        client_socket,
+                        {
+                            'status': 'error',
+                            'message': 'Too many requests. Slow down and try again.',
+                        },
+                    )
+                    continue
+
                 request = json.loads(payload.decode('utf-8'))
                 action = request.get('action')
-                peer_ip = _peer_ip(client_socket)
                 print(f"[Server] Received action: {action} from {client_socket.getpeername()}")
 
                 response = {}
@@ -187,77 +199,115 @@ class SecureChatServer:
                                 }
 
                 elif action == 'LOGIN':
-                    if not self._login_rate.allow(peer_ip):
+                    login_name = (request.get('username') or '').strip()
+                    if self._account_lock.is_locked(login_name):
+                        print(f"[SECURITY] LOGIN locked username={login_name} ip={peer_ip}")
+                        response = {
+                            'status': 'error',
+                            'message': (
+                                'This account is temporarily locked after too many '
+                                'failed attempts. Try again in about 15 minutes.'
+                            ),
+                        }
+                    elif not self._login_rate.allow(peer_ip):
                         print(f"[SECURITY] LOGIN rate limited ip={peer_ip}")
                         response = {
                             'status': 'error',
                             'message': 'Too many login attempts. Wait a minute and try again.',
                         }
-                        self.send_response(client_socket, response)
-                        continue
-                    auth_res = self.db.authenticate_user(
-                        request['username'], request['password']
-                    )
-                    if auth_res:
-                        user_id, totp_secret, role = auth_res
-                        role = normalize_role(role)
-                        totp_token = (request.get('totp_token') or '').strip()
-                        if not totp_secret:
-                            response = {
-                                'status': 'error',
-                                'message': '2FA not configured. Complete registration first.',
-                            }
-                        elif totp_token and pyotp.TOTP(totp_secret).verify(totp_token):
-                            if 'public_key' in request:
-                                self.db.update_user_public_key(
-                                    request['username'], request['public_key']
-                                )
-                            current_user = request['username']
-                            current_user_id = user_id
-                            current_user_role = role
-                            if current_user in self.clients:
-                                try:
-                                    self.clients[current_user].close()
-                                except Exception:
-                                    pass
-                            self.clients[current_user] = client_socket
-                            profile = self.db.get_user_profile(user_id)
-                            response = {
-                                'status': 'success',
-                                'message': f'Login successful. Role: {role}',
-                                'role': role,
-                                'permissions': permissions_for_role(role),
-                                'display_name': (
-                                    profile['display_name'] if profile else current_user
-                                ),
-                            }
+                    else:
+                        auth_res = self.db.authenticate_user(
+                            login_name, request['password']
+                        )
+                        if auth_res:
+                            user_id, totp_secret, role = auth_res
+                            role = normalize_role(role)
+                            totp_token = (request.get('totp_token') or '').strip()
+                            if not totp_secret:
+                                response = {
+                                    'status': 'error',
+                                    'message': '2FA not configured. Complete registration first.',
+                                }
+                            elif totp_token and pyotp.TOTP(totp_secret).verify(totp_token):
+                                self._account_lock.clear(login_name)
+                                if 'public_key' in request:
+                                    self.db.update_user_public_key(
+                                        login_name, request['public_key']
+                                    )
+                                current_user = login_name
+                                current_user_id = user_id
+                                current_user_role = role
+                                if current_user in self.clients:
+                                    try:
+                                        self.clients[current_user].close()
+                                    except Exception:
+                                        pass
+                                self.clients[current_user] = client_socket
+                                profile = self.db.get_user_profile(user_id)
+                                response = {
+                                    'status': 'success',
+                                    'message': f'Login successful. Role: {role}',
+                                    'role': role,
+                                    'permissions': permissions_for_role(role),
+                                    'display_name': (
+                                        profile['display_name'] if profile else current_user
+                                    ),
+                                }
+                            else:
+                                self._account_lock.record_failure(login_name)
+                                response = {
+                                    'status': 'error',
+                                    'message': (
+                                        'Invalid 6-digit authenticator code. '
+                                        'Check your authenticator app and try again.'
+                                    ),
+                                }
                         else:
+                            self._account_lock.record_failure(login_name)
                             response = {
                                 'status': 'error',
                                 'message': (
-                                    'Invalid 6-digit authenticator code. '
-                                    'Check your authenticator app and try again.'
+                                    'Login failed. Check your username, password, '
+                                    'and that you have registered.'
                                 ),
                             }
-                    else:
+
+                elif action == 'VERIFY_SETUP_TOTP':
+                    uname = (request.get('username') or '').strip()
+                    token = (request.get('totp_token') or '').strip()
+                    if self._account_lock.is_locked(uname):
                         response = {
                             'status': 'error',
                             'message': (
-                                'Login failed. Check your username, password, '
-                                'and that you have registered.'
+                                'Too many failed verification attempts. '
+                                'Try again in about 15 minutes.'
                             ),
+                            'verify_flow': True,
                         }
-
-                elif action == 'VERIFY_SETUP_TOTP':
-                    uname = request.get('username')
-                    token = request.get('totp_token')
-                    if uname and token and self.db.verify_totp_for_username(uname, token):
+                    elif not self._verify_totp_ip_rate.allow(peer_ip):
+                        print(f"[SECURITY] VERIFY_SETUP_TOTP rate limited ip={peer_ip}")
+                        response = {
+                            'status': 'error',
+                            'message': 'Too many verification attempts. Wait and try again.',
+                            'verify_flow': True,
+                        }
+                    elif uname and not self._verify_totp_user_rate.allow(uname.lower()):
+                        print(f"[SECURITY] VERIFY_SETUP_TOTP rate limited user={uname}")
+                        response = {
+                            'status': 'error',
+                            'message': 'Too many attempts for this account. Wait and try again.',
+                            'verify_flow': True,
+                        }
+                    elif uname and token and self.db.verify_totp_for_username(uname, token):
+                        self._account_lock.clear(uname)
                         response = {
                             'status': 'success',
                             'message': 'Authenticator verified',
                             'verify_flow': True,
                         }
                     else:
+                        if uname:
+                            self._account_lock.record_failure(uname)
                         response = {
                             'status': 'error',
                             'message': 'Invalid code or unknown user',
@@ -265,20 +315,26 @@ class SecureChatServer:
                         }
 
                 elif action == 'GET_KEY':
-                    target_user = request.get('target_user')
-                    if not target_user:
-                        response = {'status': 'error', 'message': 'target_user required'}
-                    elif current_user and target_user == current_user:
-                        response = {
-                            'status': 'error',
-                            'message': 'Cannot chat with yourself',
-                        }
+                    if not current_user:
+                        response = {'status': 'error', 'message': 'Not logged in'}
                     else:
-                        pub_key = self.db.get_user_public_key(target_user)
-                        if pub_key:
-                            response = {'status': 'success', 'public_key': pub_key}
+                        target_user = request.get('target_user')
+                        if not target_user:
+                            response = {
+                                'status': 'error',
+                                'message': 'target_user required',
+                            }
+                        elif target_user == current_user:
+                            response = {
+                                'status': 'error',
+                                'message': 'Cannot chat with yourself',
+                            }
                         else:
-                            response = {'status': 'error', 'message': 'User not found'}
+                            pub_key = self.db.get_user_public_key(target_user)
+                            if pub_key:
+                                response = {'status': 'success', 'public_key': pub_key}
+                            else:
+                                response = {'status': 'error', 'message': 'User not found'}
 
                 elif action == 'SEND_MSG':
                     if current_user:
@@ -319,13 +375,16 @@ class SecureChatServer:
                         response = {'status': 'error', 'message': 'Not logged in'}
 
                 elif action == 'GET_ALL_USERS':
-                    all_users = self.db.get_all_users()
-                    online_users = list(self.clients.keys())
-                    response = {
-                        'status': 'success',
-                        'all_users': all_users,
-                        'online_users': online_users
-                    }
+                    if not current_user:
+                        response = {'status': 'error', 'message': 'Not logged in'}
+                    else:
+                        all_users = self.db.get_all_users()
+                        online_users = list(self.clients.keys())
+                        response = {
+                            'status': 'success',
+                            'all_users': all_users,
+                            'online_users': online_users,
+                        }
 
                 elif action == 'GET_MY_GROUPS':
                     if not current_user:
@@ -938,11 +997,14 @@ class SecureChatServer:
     def send_response(self, client_socket, response):
         try:
             print(f"[Server] Sending response: {response.get('action', response.get('status'))} to {client_socket.getpeername()}")
-            payload = json.dumps(response).encode('utf-8')
-            client_socket.sendall(len(payload).to_bytes(4, 'big') + payload)
+            client_socket.sendall(encode_frame(response, max_bytes=MAX_FRAME_BYTES))
+        except FrameTooLarge as ex:
+            print(f"[Server] Send Error: response too large ({ex.length} bytes)")
         except Exception as e:
             print(f"[Server] Send Error: {e}")
 
 if __name__ == "__main__":
-    server = SecureChatServer()
+    bind_host = os.environ.get('SECURECHAT_BIND_HOST', '127.0.0.1')
+    bind_port = int(os.environ.get('SECURECHAT_TCP_PORT', '12345'))
+    server = SecureChatServer(host=bind_host, port=bind_port)
     server.start()
